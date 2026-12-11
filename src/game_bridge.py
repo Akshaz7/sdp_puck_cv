@@ -39,7 +39,7 @@ log = logging.getLogger(__name__)
 
 # UDP config — two-way communication with CV Pi
 UDP_LISTEN_PORT = 5555
-CV_PI_IP = "192.168.105.134"  # tentomon
+CV_PI_IP = "10.0.0.1"  # tentomon (ethernet direct link)
 CV_PI_PORT = 5556  # tentomon listens on this port
 
 

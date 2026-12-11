@@ -9,7 +9,7 @@ from src.game_manager import GameMode, GameState
 logger = logging.getLogger(__name__)
 
 # Network bridge: CV Pi sends goal events to Screen Pi over UDP
-SCREEN_PI_IP = "192.168.105.183"  # slowbro
+SCREEN_PI_IP = "10.0.0.2"  # slowbro (ethernet direct link)
 SCREEN_PI_PORT = 5555
 
 

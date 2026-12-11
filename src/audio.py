@@ -1,619 +1,369 @@
 """
-Game Bridge — connects TFT Touch Panel, Gameduino Displays, and Motor Controller.
+GOAL-E 8-bit Retro Audio Engine
 
-The Pi has up to 4 Arduinos plugged in via USB:
-  - TFT Uno: sends MODE:xxx and START when user selects a game mode
-  - Human Display: Gameduino facing the human player
-  - Robot Display: Gameduino facing the robot side (optional)
-  - Motor Controller: H-bot gantry for pusher movement (optional)
+Generates chiptune-style sound effects and background music
+using pure Python (numpy + wave). No external audio files needed.
 
-Usage:
-    python3 game_bridge.py --tft /dev/ttyACM0 --human /dev/ttyACM1 --motor /dev/ttyACM2
+Plays audio through USB speaker via pygame mixer.
 """
 
-import argparse
-import serial
-import socket
-import time
-import logging
-import sys
-import select
-import tty
-import termios
-import random
-import math
-import threading
+import numpy as np
+import wave
+import struct
+import os
+import tempfile
 
-try:
-    from audio import AudioEngine
-    HAS_AUDIO = True
-except ImportError:
-    try:
-        from src.audio import AudioEngine
-        HAS_AUDIO = True
-    except ImportError:
-        HAS_AUDIO = False
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-log = logging.getLogger(__name__)
-
-# UDP config — two-way communication with CV Pi
-UDP_LISTEN_PORT = 5555
-CV_PI_IP = "192.168.105.134"  # tentomon
-CV_PI_PORT = 5556  # tentomon listens on this port
+SAMPLE_RATE = 22050
+TEMP_DIR = tempfile.mkdtemp(prefix="goale_audio_")
 
 
-class CVBridgeListener:
-    """Listens for UDP messages from the CV Pi (goal detection, scores, etc.)."""
-
-    def __init__(self, port: int = UDP_LISTEN_PORT):
-        self._port = port
-        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._sock.bind(("0.0.0.0", port))
-        self._sock.setblocking(False)
-        self._lock = threading.Lock()
-        self._pending: list[str] = []
-        self._running = True
-        self._thread = threading.Thread(target=self._listen_loop, daemon=True)
-        self._thread.start()
-        log.info("UDP listener started on port %d" % port)
-
-    def _listen_loop(self):
-        while self._running:
-            try:
-                data, addr = self._sock.recvfrom(1024)
-                msg = data.decode("utf-8").strip()
-                if msg:
-                    with self._lock:
-                        self._pending.append(msg)
-                    log.info("<- CV Pi (%s): %s" % (addr[0], msg))
-            except BlockingIOError:
-                time.sleep(0.01)
-            except OSError:
-                if self._running:
-                    log.error("UDP receive error")
-                break
-
-    def get_messages(self) -> list[str]:
-        with self._lock:
-            msgs = self._pending.copy()
-            self._pending.clear()
-        return msgs
-
-    def stop(self):
-        self._running = False
-        self._sock.close()
+def _save_wav(filename, samples):
+    """Save numpy float array as 16-bit WAV."""
+    path = os.path.join(TEMP_DIR, filename)
+    data = (samples * 32767).astype(np.int16)
+    with wave.open(path, 'w') as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(SAMPLE_RATE)
+        f.writeframes(data.tobytes())
+    return path
 
 
-class CVPiSender:
-    """Sends game state messages to the CV Pi over UDP."""
-
-    def __init__(self, ip: str = CV_PI_IP, port: int = CV_PI_PORT):
-        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._addr = (ip, port)
-
-    def send(self, msg: str):
-        try:
-            self._sock.sendto((msg + "\n").encode("utf-8"), self._addr)
-            log.info("-> CV Pi: %s" % msg)
-        except OSError as e:
-            log.warning("UDP send to CV Pi failed: %s" % e)
-
-    def stop(self):
-        self._sock.close()
+def _square_wave(freq, duration, volume=0.3):
+    """Generate a square wave (classic 8-bit sound)."""
+    t = np.linspace(0, duration, int(SAMPLE_RATE * duration), endpoint=False)
+    return volume * np.sign(np.sin(2 * np.pi * freq * t))
 
 
-# Gantry constants (mm) — calibrated 2026-03-12
-TABLE_WIDTH = 300.0
-DEFENCE_Y = 95.0  # centre of Y range (190mm / 2)
-CENTRE_X = TABLE_WIDTH / 2.0
-MARGIN = 15.0  # don't go right to the edge
+def _triangle_wave(freq, duration, volume=0.3):
+    """Generate a triangle wave."""
+    t = np.linspace(0, duration, int(SAMPLE_RATE * duration), endpoint=False)
+    return volume * (2 * np.abs(2 * (t * freq - np.floor(t * freq + 0.5))) - 1)
 
 
-class RobotBrain:
-    """Controls the robot pusher movement in different patterns.
+def _noise(duration, volume=0.1):
+    """Generate white noise (for percussion)."""
+    n = int(SAMPLE_RATE * duration)
+    return volume * np.random.uniform(-1, 1, n)
 
-    Moves along the defence line (y=1100) with varying strategies
-    to make it unpredictable and fun to play against.
+
+def _envelope(samples, attack=0.01, decay=0.05, sustain=0.7, release=0.1):
+    """Apply ADSR envelope to samples."""
+    n = len(samples)
+    env = np.ones(n)
+    a = int(attack * SAMPLE_RATE)
+    d = int(decay * SAMPLE_RATE)
+    r = int(release * SAMPLE_RATE)
+    if a > 0:
+        env[:a] = np.linspace(0, 1, a)
+    if d > 0 and a + d < n:
+        env[a:a+d] = np.linspace(1, sustain, d)
+    if a + d < n - r:
+        env[a+d:n-r] = sustain
+    if r > 0:
+        env[n-r:] = np.linspace(sustain, 0, r)
+    return samples * env
+
+
+def _concat(*parts):
+    """Concatenate audio parts."""
+    return np.concatenate(parts)
+
+
+def _mix(*parts):
+    """Mix audio parts (must be same length). Pad shorter ones."""
+    max_len = max(len(p) for p in parts)
+    result = np.zeros(max_len)
+    for p in parts:
+        padded = np.zeros(max_len)
+        padded[:len(p)] = p
+        result += padded
+    return np.clip(result, -1, 1)
+
+
+def generate_idle_music():
+    """Generate a looping tron/arcade idle theme (~8 seconds)."""
+    bpm = 120
+    beat = 60.0 / bpm
+    half = beat / 2
+    quarter = beat / 4
+
+    # Bass line — deep square wave pattern
+    bass_notes = [65, 65, 82, 82, 98, 98, 82, 82,
+                  73, 73, 87, 87, 98, 98, 110, 110]
+    bass = _concat(*[_envelope(_square_wave(f, half, 0.2), release=0.05)
+                      for f in bass_notes])
+
+    # Lead melody — triangle wave, tron-style arpeggios
+    lead_notes = [
+        (262, half), (330, half), (392, half), (523, half),
+        (392, half), (330, half), (262, beat),
+        (294, half), (349, half), (440, half), (523, half),
+        (440, half), (349, half), (294, beat),
+    ]
+    lead = _concat(*[_envelope(_triangle_wave(f, d, 0.25), release=0.03)
+                      for f, d in lead_notes])
+
+    # Hi-hat pattern — noise clicks
+    hh = _concat(*[_concat(_envelope(_noise(quarter * 0.3, 0.08), attack=0.001,
+                   decay=0.02, sustain=0.0, release=0.01),
+                   np.zeros(int(SAMPLE_RATE * quarter * 0.7)))
+                   for _ in range(32)])
+
+    max_len = max(len(bass), len(lead), len(hh))
+    result = _mix(
+        np.pad(bass, (0, max(0, max_len - len(bass)))),
+        np.pad(lead, (0, max(0, max_len - len(lead)))),
+        np.pad(hh, (0, max(0, max_len - len(hh))))
+    )
+
+    return _save_wav("idle_music.wav", result)
+
+
+def generate_gameplay_music():
+    """Generate faster-paced gameplay loop (~6 seconds)."""
+    bpm = 160
+    beat = 60.0 / bpm
+    half = beat / 2
+    quarter = beat / 4
+
+    # Driving bass
+    bass_pattern = [98, 98, 98, 131, 98, 98, 147, 131,
+                    110, 110, 110, 147, 110, 110, 165, 147,
+                    131, 131, 131, 165, 131, 131, 196, 165,
+                    110, 110, 110, 147, 110, 110, 98, 82]
+    bass = _concat(*[_envelope(_square_wave(f, quarter, 0.2),
+                      attack=0.005, decay=0.02, sustain=0.6, release=0.01)
+                      for f in bass_pattern])
+
+    # Rapid arpeggio lead
+    arp_notes = [523, 659, 784, 659, 523, 659, 784, 1047,
+                 587, 698, 880, 698, 587, 698, 880, 1175,
+                 659, 784, 1047, 784, 659, 784, 1047, 1319,
+                 587, 698, 880, 698, 523, 659, 784, 523]
+    lead = _concat(*[_envelope(_triangle_wave(f, quarter, 0.2),
+                      attack=0.005, release=0.02)
+                      for f in arp_notes])
+
+    # Kick-hat pattern
+    kick_hat = []
+    for i in range(32):
+        if i % 4 == 0:
+            kick_hat.append(_envelope(_square_wave(55, quarter * 0.5, 0.3),
+                            attack=0.001, decay=0.05, sustain=0.0, release=0.01))
+            kick_hat.append(np.zeros(int(SAMPLE_RATE * quarter * 0.5)))
+        elif i % 2 == 0:
+            kick_hat.append(_envelope(_noise(quarter * 0.3, 0.1),
+                            attack=0.001, decay=0.02, sustain=0.0, release=0.01))
+            kick_hat.append(np.zeros(int(SAMPLE_RATE * quarter * 0.7)))
+        else:
+            kick_hat.append(np.zeros(int(SAMPLE_RATE * quarter)))
+    perc = _concat(*kick_hat)
+
+    max_len = max(len(bass), len(lead), len(perc))
+    result = _mix(
+        np.pad(bass, (0, max(0, max_len - len(bass)))),
+        np.pad(lead, (0, max(0, max_len - len(lead)))),
+        np.pad(perc, (0, max(0, max_len - len(perc))))
+    )
+
+    return _save_wav("gameplay_music.wav", result)
+
+
+def _generate_voice(text, filename, speed=100, pitch=1, voice="en+m3"):
+    """Generate an arcade announcer voice using espeak.
+
+    Uses deep male voice with low pitch for that Mortal Kombat / Street Fighter feel.
+    Returns numpy samples or None if espeak not available.
     """
-
-    def __init__(self, motor_ser):
-        self.motor = motor_ser
-        self.current_x = CENTRE_X
-        self.target_x = CENTRE_X
-        self.last_send = 0
-        self.min_interval = 0.05  # 50ms between motor commands
-        self.pattern = "patrol"
-        self.pattern_start = 0
-        self.difficulty = 1  # 1=easy, 2=medium, 3=hard
-
-        # Patrol state
-        self.patrol_target = CENTRE_X
-        self.patrol_wait_until = 0
-
-        # Fake-out state
-        self.fake_dir = 1
-        self.fake_phase = 0
-
-        # Pattern switch timer
-        self.next_pattern_switch = 0
-
-    def set_difficulty(self, mode):
-        """Set difficulty based on game mode."""
-        if mode in ("FREE", "FIRST3"):
-            self.difficulty = 1
-        elif mode in ("FIRST5", "TIMED3"):
-            self.difficulty = 2
-        else:
-            self.difficulty = 3
-
-    def send_position(self, x, y=DEFENCE_Y):
-        """Send position to motor controller (rate-limited)."""
-        now = time.time()
-        if now - self.last_send < self.min_interval:
-            return
-        x = max(MARGIN, min(TABLE_WIDTH - MARGIN, x))
-        cmd = "X%dY%d" % (int(x), int(y))
-        self.motor.write((cmd + "\n").encode())
-        self.motor.flush()
-        self.current_x = x
-        self.last_send = now
-
-    def update(self):
-        """Called every loop iteration. Moves the pusher."""
-        now = time.time()
-
-        # Switch patterns periodically for unpredictability
-        if now >= self.next_pattern_switch:
-            self._pick_pattern()
-
-        if self.pattern == "patrol":
-            self._do_patrol(now)
-        elif self.pattern == "stalk":
-            self._do_stalk(now)
-        elif self.pattern == "fakeout":
-            self._do_fakeout(now)
-        elif self.pattern == "guard_centre":
-            self._do_guard_centre(now)
-        elif self.pattern == "sweep":
-            self._do_sweep(now)
-
-    def _pick_pattern(self):
-        """Randomly select next movement pattern."""
-        patterns = ["patrol", "stalk", "fakeout", "guard_centre", "sweep"]
-        weights = {
-            1: [30, 10, 10, 30, 20],  # easy: mostly patrol and guard centre
-            2: [20, 20, 20, 15, 25],  # medium: balanced
-            3: [10, 25, 30, 10, 25],  # hard: more fakeouts and stalking
-        }
-        w = weights[self.difficulty]
-        self.pattern = random.choices(patterns, weights=w, k=1)[0]
-        self.pattern_start = time.time()
-
-        # Duration varies by pattern
-        durations = {
-            "patrol": random.uniform(3, 6),
-            "stalk": random.uniform(2, 5),
-            "fakeout": random.uniform(2, 4),
-            "guard_centre": random.uniform(2, 4),
-            "sweep": random.uniform(3, 5),
-        }
-        self.next_pattern_switch = time.time() + durations[self.pattern]
-        log.info("Robot pattern: %s (difficulty %d)" % (self.pattern, self.difficulty))
-
-    def _do_patrol(self, now):
-        """Move to random positions along the defence line, pause, repeat."""
-        if now >= self.patrol_wait_until:
-            self.patrol_target = random.uniform(MARGIN + 15, TABLE_WIDTH - MARGIN - 15)
-            pause = random.uniform(0.3, 1.5) if self.difficulty < 3 else random.uniform(0.1, 0.6)
-            self.patrol_wait_until = now + pause + abs(self.patrol_target - self.current_x) / 400
-        # Move toward target
-        self.send_position(self.patrol_target)
-
-    def _do_stalk(self, now):
-        """Slowly drift toward a random side, then snap to the other — mimics reading the player."""
-        elapsed = now - self.pattern_start
-        cycle = elapsed % 3.0
-        if cycle < 2.0:
-            # Slow drift to one side
-            drift_target = MARGIN + 20 if int(elapsed / 3) % 2 == 0 else TABLE_WIDTH - MARGIN - 20
-            speed = 0.3 if self.difficulty == 1 else 0.5
-            new_x = self.current_x + (drift_target - self.current_x) * speed * 0.02
-            self.send_position(new_x)
-        else:
-            # Quick snap to opposite
-            snap_target = TABLE_WIDTH - MARGIN - 20 if int(elapsed / 3) % 2 == 0 else MARGIN + 20
-            self.send_position(snap_target)
-
-    def _do_fakeout(self, now):
-        """Quick juke movements — start going one way then snap the other."""
-        elapsed = now - self.pattern_start
-        cycle_len = 1.0 if self.difficulty < 3 else 0.6
-        phase = (elapsed % cycle_len) / cycle_len
-
-        if phase < 0.4:
-            # Juke one direction
-            juke_x = CENTRE_X + self.fake_dir * 70 * phase
-            self.send_position(juke_x)
-        elif phase < 0.5:
-            # Pause
-            pass
-        else:
-            # Snap opposite
-            snap_x = CENTRE_X - self.fake_dir * 80 * (phase - 0.5) * 2
-            self.send_position(snap_x)
-
-        # Flip direction each cycle
-        if phase > 0.95:
-            self.fake_dir *= -1
-
-    def _do_guard_centre(self, now):
-        """Hold near centre with small random jitters."""
-        jitter = random.uniform(-15, 15) if self.difficulty == 1 else random.uniform(-30, 30)
-        target = CENTRE_X + jitter
-        new_x = self.current_x + (target - self.current_x) * 0.1
-        self.send_position(new_x)
-
-    def _do_sweep(self, now):
-        """Smooth sinusoidal sweep across the table."""
-        elapsed = now - self.pattern_start
-        speed = 1.5 if self.difficulty < 3 else 2.5
-        amplitude = (TABLE_WIDTH / 2) - MARGIN - 20
-        x = CENTRE_X + amplitude * math.sin(elapsed * speed)
-        self.send_position(x)
-
-    def go_home(self):
-        """Return to centre of defence line."""
-        self.send_position(CENTRE_X, DEFENCE_Y)
-
-    def stop(self):
-        """Stop and go home."""
-        self.go_home()
-
-
-class GameState:
-    """Tracks the current game state."""
-
-    def __init__(self):
-        self.mode = None
-        self.human_score = 0
-        self.robot_score = 0
-        self.playing = False
-        self.start_time = 0
-        self.time_limit = 0
-        self.target_score = 0
-
-    def reset(self, mode):
-        self.mode = mode
-        self.human_score = 0
-        self.robot_score = 0
-        self.playing = True
-        self.start_time = time.time()
-        if mode == "FREE":
-            self.time_limit = 0; self.target_score = 0
-        elif mode == "FIRST3":
-            self.time_limit = 0; self.target_score = 3
-        elif mode == "FIRST5":
-            self.time_limit = 0; self.target_score = 5
-        elif mode == "FIRST7":
-            self.time_limit = 0; self.target_score = 7
-        elif mode == "TIMED3":
-            self.time_limit = 180; self.target_score = 0
-        elif mode == "TIMED5":
-            self.time_limit = 300; self.target_score = 0
-
-    def check_win(self):
-        if not self.playing:
-            return None
-        if self.target_score > 0:
-            if self.human_score >= self.target_score:
-                return "HUMAN"
-            if self.robot_score >= self.target_score:
-                return "ROBOT"
-        if self.time_limit > 0:
-            elapsed = time.time() - self.start_time
-            if elapsed >= self.time_limit:
-                if self.human_score > self.robot_score:
-                    return "HUMAN"
-                elif self.robot_score > self.human_score:
-                    return "ROBOT"
-                else:
-                    return None
+    import subprocess
+    path = os.path.join(TEMP_DIR, filename)
+    try:
+        subprocess.run(
+            ["espeak", "-v", voice, "-s", str(speed), "-p", str(pitch),
+             "-a", "200", "-w", path, text],
+            check=True, capture_output=True, timeout=5
+        )
+        # Read back and resample to our sample rate
+        with wave.open(path, 'r') as f:
+            raw = f.readframes(f.getnframes())
+            sr = f.getframerate()
+            ch = f.getnchannels()
+        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float64) / 32767.0
+        if ch > 1:
+            samples = samples[::ch]
+        # Resample to SAMPLE_RATE
+        if sr != SAMPLE_RATE:
+            indices = np.linspace(0, len(samples) - 1, int(len(samples) * SAMPLE_RATE / sr))
+            samples = np.interp(indices, np.arange(len(samples)), samples)
+        # Add some grit — subtle distortion for that arcade cabinet feel
+        samples = np.clip(samples * 1.5, -1, 1)
+        # Layer with a pitch-shifted copy for depth
+        shift = np.zeros_like(samples)
+        step = 0.85  # lower pitch layer
+        idx = np.arange(0, len(samples) * step, step).astype(int)
+        idx = idx[idx < len(samples)]
+        shift[:len(idx)] = samples[idx] * 0.4
+        samples = np.clip(samples + shift, -1, 1)
+        return samples
+    except Exception:
         return None
 
-    def score_string(self):
-        return "S:%d:%d" % (self.human_score, self.robot_score)
+
+def generate_goal_sfx():
+    """Generate a goal celebration: chiptune arpeggio + voice shouting GOAL!"""
+    # Rising arpeggio with fanfare feel
+    notes = [
+        (523, 0.1), (659, 0.1), (784, 0.1), (1047, 0.2),
+        (784, 0.05), (1047, 0.05), (1319, 0.3),
+        (1047, 0.1), (1319, 0.1), (1568, 0.4),
+    ]
+    sfx = _concat(*[_envelope(_square_wave(f, d, 0.3), release=0.02)
+                     for f, d in notes])
+
+    # Arcade announcer voice — deep, booming "GOAL!"
+    voice = _generate_voice("GOAL!", "goal_voice.wav", speed=80, pitch=1)
+    if voice is not None:
+        sfx = _mix(sfx, voice * 0.9)
+
+    return _save_wav("goal.wav", sfx)
 
 
-def find_serial_ports():
-    import glob
-    ports = []
-    for p in ["/dev/ttyUSB*", "/dev/ttyACM*"]:
-        ports.extend(glob.glob(p))
-    ports.sort()
-    return ports
+def generate_win_sfx():
+    """Generate a victory fanfare with announcer (~2 seconds)."""
+    notes = [
+        (523, 0.15), (523, 0.15), (523, 0.15), (523, 0.3),
+        (415, 0.3), (466, 0.3),
+        (523, 0.2), (466, 0.1), (523, 0.6),
+    ]
+    sfx = _concat(*[_envelope(_square_wave(f, d, 0.35), release=0.03)
+                     for f, d in notes])
+    harmony = [
+        (262, 0.15), (262, 0.15), (262, 0.15), (262, 0.3),
+        (208, 0.3), (233, 0.3),
+        (262, 0.2), (233, 0.1), (262, 0.6),
+    ]
+    harm = _concat(*[_envelope(_triangle_wave(f, d, 0.2), release=0.03)
+                      for f, d in harmony])
+    music = _mix(sfx, harm)
+
+    voice = _generate_voice("YOU WIN!", "win_voice.wav", speed=90, pitch=5)
+    if voice is not None:
+        music = _mix(music, voice * 0.85)
+
+    return _save_wav("win.wav", music)
 
 
-def send(ser, msg):
-    ser.write((msg + "\n").encode())
-    ser.flush()
-    log.info("-> %s: %s" % (ser.port, msg))
+def generate_lose_sfx():
+    """Generate a defeat sound with announcer (~1.5 seconds)."""
+    notes = [
+        (392, 0.3), (349, 0.3), (330, 0.3), (262, 0.6),
+    ]
+    sfx = _concat(*[_envelope(_square_wave(f, d, 0.3),
+                      decay=0.1, sustain=0.4, release=0.1)
+                     for f, d in notes])
+
+    voice = _generate_voice("YOU LOSE!", "lose_voice.wav", speed=80, pitch=1)
+    if voice is not None:
+        sfx = _mix(sfx, voice * 0.85)
+
+    return _save_wav("lose.wav", sfx)
 
 
-def send_both(human_disp, robot_disp, msg):
-    send(human_disp, msg)
-    if robot_disp:
-        send(robot_disp, msg)
+def generate_gameon_sfx():
+    """Generate arcade 'GAME ON!' announcement for game start."""
+    # Quick power-up arpeggio
+    notes = [
+        (262, 0.05), (330, 0.05), (392, 0.05), (523, 0.1),
+        (659, 0.1), (784, 0.15),
+    ]
+    sfx = _concat(*[_envelope(_square_wave(f, d, 0.3), release=0.02)
+                     for f, d in notes])
+
+    voice = _generate_voice("GAME ON!", "fight_voice.wav", speed=90, pitch=1)
+    if voice is not None:
+        sfx = _mix(sfx, voice * 0.9)
+
+    return _save_wav("fight.wav", sfx)
 
 
-def send_win(human_disp, robot_disp, winner):
-    send(human_disp, "WIN:%s" % winner)
-    if robot_disp:
-        flipped = "ROBOT" if winner == "HUMAN" else "HUMAN"
-        send(robot_disp, "WIN:%s" % flipped)
+class AudioEngine:
+    """Manages game audio playback via pygame mixer."""
 
+    def __init__(self, device_name=None):
+        import platform
+        import pygame
+        # Set SDL audio device to USB speaker if specified
+        if device_name and platform.system() == "Linux":
+            os.environ['SDL_AUDIODRIVER'] = 'alsa'
+            os.environ['AUDIODEV'] = device_name
+        pygame.mixer.init(frequency=SAMPLE_RATE, size=-16, channels=1, buffer=4096)
+        self.pygame = pygame
 
-def main():
-    parser = argparse.ArgumentParser(description="GOAL-E Game Bridge")
-    parser.add_argument("--tft", type=str, default=None,
-                        help="Serial port for TFT Touch Uno")
-    parser.add_argument("--human", type=str, default=None,
-                        help="Serial port for human-side Gameduino display")
-    parser.add_argument("--robot", type=str, default=None,
-                        help="Serial port for robot-side Gameduino display")
-    parser.add_argument("--motor", type=str, default=None,
-                        help="Serial port for motor controller")
-    parser.add_argument("--baud", type=int, default=9600,
-                        help="Baud rate (default 9600)")
-    parser.add_argument("--no-audio", action="store_true",
-                        help="Disable audio")
-    args = parser.parse_args()
+        # Generate all audio
+        print("Generating 8-bit audio...")
+        self.idle_path = generate_idle_music()
+        self.gameplay_path = generate_gameplay_music()
+        self.goal_path = generate_goal_sfx()
+        self.win_path = generate_win_sfx()
+        self.lose_path = generate_lose_sfx()
+        self.fight_path = generate_gameon_sfx()
 
-    # Auto-detect ports if not specified
-    if args.tft is None or args.human is None:
-        ports = find_serial_ports()
-        if len(ports) < 2:
-            log.error("Need at least 2 serial ports, found %d: %s" % (len(ports), ports))
-            return
-        if args.tft is None:
-            args.tft = ports[0]
-        if args.human is None:
-            args.human = ports[1]
-        if args.robot is None and len(ports) >= 3:
-            remaining = [p for p in ports if p != args.tft and p != args.human]
-            if remaining:
-                args.robot = remaining[0]
-        log.info("Auto-detected: TFT=%s, Human=%s, Robot=%s" % (
-            args.tft, args.human, args.robot))
+        # Load as pygame sounds
+        self.sfx_goal = pygame.mixer.Sound(self.goal_path)
+        self.sfx_win = pygame.mixer.Sound(self.win_path)
+        self.sfx_lose = pygame.mixer.Sound(self.lose_path)
+        self.sfx_gameon = pygame.mixer.Sound(self.fight_path)
+        print("Audio ready!")
 
-    log.info("Opening TFT on %s" % args.tft)
-    tft = serial.Serial(args.tft, args.baud, timeout=0.05)
-    log.info("Opening Human Display on %s" % args.human)
-    human_disp = serial.Serial(args.human, args.baud, timeout=0.05)
+    def play_idle_music(self):
+        self.pygame.mixer.music.load(self.idle_path)
+        self.pygame.mixer.music.play(-1)  # loop forever
 
-    robot_disp = None
-    if args.robot:
-        log.info("Opening Robot Display on %s" % args.robot)
-        robot_disp = serial.Serial(args.robot, args.baud, timeout=0.05)
+    def play_gameplay_music(self):
+        self.pygame.mixer.music.load(self.gameplay_path)
+        self.pygame.mixer.music.play(-1)
 
-    motor = None
-    brain = None
-    if args.motor:
-        log.info("Opening Motor Controller on %s" % args.motor)
-        motor = serial.Serial(args.motor, args.baud, timeout=0.05)
-        time.sleep(2)  # wait for motor Arduino to reset
-        brain = RobotBrain(motor)
+    def play_gameon(self):
+        self.sfx_gameon.play()
 
-    # Wait for Arduinos to reset after serial open
-    time.sleep(2)
-    log.info("All Arduinos connected")
+    def play_goal(self):
+        self.sfx_goal.play()
 
-    # Init audio
-    audio = None
-    if HAS_AUDIO and not args.no_audio:
-        try:
-            audio = AudioEngine(device_name="plughw:1,0")
-        except Exception as e:
-            log.warning("Audio init failed: %s" % e)
-            audio = None
+    def play_win(self):
+        self.pygame.mixer.music.stop()
+        self.sfx_win.play()
 
-    # Put displays in idle/waiting state
-    send_both(human_disp, robot_disp, "STATE:WAITING")
-    if audio:
-        audio.play_idle_music()
-    if brain:
-        brain.go_home()
+    def play_lose(self):
+        self.pygame.mixer.music.stop()
+        self.sfx_lose.play()
 
-    game = GameState()
+    def stop(self):
+        self.pygame.mixer.music.stop()
 
-    # Start UDP listener for CV Pi goal events + sender for game state
-    cv_listener = CVBridgeListener()
-    cv_sender = CVPiSender()
-
-    old_settings = termios.tcgetattr(sys.stdin)
-    tty.setcbreak(sys.stdin.fileno())
-
-    log.info("Keyboard: [h] human goal, [r] robot goal, [q] quit")
-
-    def score_goal(scorer):
-        if not game.playing:
-            log.info("No game in progress")
-            return
-        if scorer == "H":
-            game.human_score += 1
-        else:
-            game.robot_score += 1
-        log.info("GOAL! %s -- %d:%d" % (
-            "Human" if scorer == "H" else "Robot",
-            game.human_score, game.robot_score))
-        send_both(human_disp, robot_disp, "G:" + scorer)
-        send(tft, "G:" + scorer)
-        if audio:
-            audio.play_goal()
-        send_both(human_disp, robot_disp, game.score_string())
-        send(tft, game.score_string())
-
-        # Pause robot during goal celebration
-        if brain:
-            brain.go_home()
-
-        winner = game.check_win()
-        if winner:
-            time.sleep(0.5)
-            send_win(human_disp, robot_disp, winner)
-            send(tft, "WIN:" + winner)
-            game.playing = False
-            if brain:
-                brain.stop()
-            if audio:
-                if winner == "HUMAN":
-                    audio.play_win()
-                else:
-                    audio.play_lose()
-            log.info("Game over! Winner: %s" % winner)
-
-    try:
-        while True:
-            # Keyboard input
-            if select.select([sys.stdin], [], [], 0)[0]:
-                key = sys.stdin.read(1)
-                if key == "h":
-                    score_goal("H")
-                elif key == "r":
-                    score_goal("R")
-                elif key == "q":
-                    break
-
-            # Read from TFT touch panel
-            if tft.in_waiting > 0:
-                line = tft.readline().decode("utf-8", errors="ignore").strip()
-                if line:
-                    log.info("<- TFT: %s" % line)
-
-                    if line.startswith("MODE:"):
-                        game.reset(line[5:])
-                        if brain:
-                            brain.set_difficulty(game.mode)
-                        log.info("Game mode: %s" % game.mode)
-
-                    elif line == "START":
-                        send_both(human_disp, robot_disp, "STATE:PLAYING")
-                        send(tft, "STATE:PLAYING")
-                        cv_sender.send("STATE:PLAYING")
-                        cv_sender.send("MODE:%s" % game.mode)
-                        send_both(human_disp, robot_disp, game.score_string())
-                        if game.time_limit > 0:
-                            send_both(human_disp, robot_disp,
-                                      "T:%d" % game.time_limit)
-                        if audio:
-                            audio.play_gameon()
-                            time.sleep(0.8)
-                            audio.play_gameplay_music()
-                        log.info("Game started!")
-
-                    elif line == "RESET":
-                        game.playing = False
-                        send_both(human_disp, robot_disp, "STATE:WAITING")
-                        send(tft, "STATE:WAITING")
-                        cv_sender.send("STATE:WAITING")
-                        if brain:
-                            brain.stop()
-                        if audio:
-                            audio.play_idle_music()
-                        log.info("Game reset")
-
-            # Read from CV Pi (UDP goal events)
-            for msg in cv_listener.get_messages():
-                if msg.startswith("G:"):
-                    scorer = msg[2:]  # "H" or "R"
-                    score_goal(scorer)
-                elif msg.startswith("S:"):
-                    # Score sync from CV Pi — update our state
-                    parts = msg.split(":")
-                    if len(parts) == 3:
-                        game.human_score = int(parts[1])
-                        game.robot_score = int(parts[2])
-                        send_both(human_disp, robot_disp, game.score_string())
-                        send(tft, game.score_string())
-                elif msg.startswith("STATE:"):
-                    state = msg[6:]
-                    if state == "PLAYING":
-                        send_both(human_disp, robot_disp, "STATE:PLAYING")
-                        send(tft, "STATE:PLAYING")
-                    elif state == "WAITING":
-                        game.playing = False
-                        send_both(human_disp, robot_disp, "STATE:WAITING")
-                        send(tft, "STATE:WAITING")
-                elif msg.startswith("WIN:"):
-                    winner = msg[4:]
-                    send_win(human_disp, robot_disp, winner)
-                    send(tft, "WIN:" + winner)
-                    game.playing = False
-                    if brain:
-                        brain.stop()
-                    if audio:
-                        if winner == "HUMAN":
-                            audio.play_win()
-                        else:
-                            audio.play_lose()
-
-            # Read from displays (drain any output)
-            if human_disp.in_waiting > 0:
-                line = human_disp.readline().decode("utf-8", errors="ignore").strip()
-                if line:
-                    log.info("<- HumanDisp: %s" % line)
-
-            if robot_disp and robot_disp.in_waiting > 0:
-                line = robot_disp.readline().decode("utf-8", errors="ignore").strip()
-                if line:
-                    log.info("<- RobotDisp: %s" % line)
-
-            # Read from motor controller (drain OK responses)
-            if motor and motor.in_waiting > 0:
-                line = motor.readline().decode("utf-8", errors="ignore").strip()
-                if line:
-                    log.info("<- Motor: %s" % line)
-
-            # Update robot movement during gameplay
-            if game.playing and brain:
-                brain.update()
-
-            # Check timed game expiry
-            if game.playing and game.time_limit > 0:
-                winner = game.check_win()
-                if winner:
-                    send_win(human_disp, robot_disp, winner)
-                    send(tft, "WIN:" + winner)
-                    game.playing = False
-                    if brain:
-                        brain.stop()
-                    if audio:
-                        if winner == "HUMAN":
-                            audio.play_win()
-                        else:
-                            audio.play_lose()
-                    log.info("Time's up! Winner: %s" % winner)
-
-            time.sleep(0.01)
-
-    except KeyboardInterrupt:
-        log.info("Shutting down")
-    finally:
-        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_settings)
-        cv_listener.stop()
-        cv_sender.stop()
-        if brain:
-            brain.stop()
-        if audio:
-            audio.cleanup()
-        tft.close()
-        human_disp.close()
-        if robot_disp:
-            robot_disp.close()
-        if motor:
-            motor.close()
+    def cleanup(self):
+        self.pygame.mixer.quit()
+        import shutil
+        shutil.rmtree(TEMP_DIR, ignore_errors=True)
 
 
 if __name__ == "__main__":
-    main()
+    # Test: generate and play all sounds
+    engine = AudioEngine(device_name="plughw:1,0")
+    import time
+    print("Playing idle music...")
+    engine.play_idle_music()
+    time.sleep(5)
+    print("Playing gameplay music...")
+    engine.play_gameplay_music()
+    time.sleep(5)
+    print("Goal!")
+    engine.play_goal()
+    time.sleep(2)
+    print("Win!")
+    engine.play_win()
+    time.sleep(3)
+    print("Lose!")
+    engine.play_lose()
+    time.sleep(2)
+    engine.cleanup()

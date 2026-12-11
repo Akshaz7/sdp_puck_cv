@@ -181,10 +181,11 @@ void processSerial(const char* cmd) {
 //              TOUCH
 // ===============================================
 void handleTouch(int rawX, int rawY) {
-    // Map raw touch to screen coords — swap X/Y and invert if needed
-    // Try standard mapping first, then swap axes
+    // Map raw touch to screen coords, then flip for 180-degree rotation
     int tx = map(rawX, TS_MINX, TS_MAXX, 0, 240);
     int ty = map(rawY, TS_MINY, TS_MAXY, 0, 320);
+    tx = 240 - tx;
+    ty = 320 - ty;
 
     // Debug: print mapped coords to serial
     Serial.print("TOUCH tx=");
@@ -230,6 +231,10 @@ void setup() {
     Serial.begin(9600);
     SPI.begin();
     Tft.TFTinit();
+    // Flip display 180 degrees (MY + MX bits in MADCTL register 0x36)
+    // Remove these two lines to go back to normal orientation
+    Tft.sendCMD(0x36);
+    Tft.WRITE_DATA(0xC0);  // MY=1, MX=1 = 180 degree rotation
     TFT_BL_ON;
     randomSeed(analogRead(A5));
     drawModeScreen();
